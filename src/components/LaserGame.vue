@@ -8,6 +8,7 @@ const gameMode = ref('solo') // 'solo' | 'duo' | 'spectator'
 const difficulty = ref('normal') // 'easy' | 'normal' | 'hard'
 const gameState = ref('menu') // 'menu' | 'playing' | 'paused' | 'stage_clear' | 'gameover' | 'victory' | 'duel_end'
 const menuTab = ref('play') // 'play' | 'briefing' | 'doors' | 'controls' | 'ranking'
+const pausePanel = ref('main') // 'main' | 'controls'
 const gameOverReason = ref('')
 const duelWinnerName = ref('')
 const duelSummary = ref('')
@@ -175,7 +176,7 @@ const TILE = 52
 const COLS = 15
 const ROWS = 11
 
-// 0: sol, 1: mur blindé, 2: mur destructible, 3: porte dynamique, 4: sortie (utilisée en mode solo)
+// 0: sol, 1: mur blindé, 2: mur destructible, 3: porte dynamique, 4: sortie (solo & visiteur)
 const STAGE_MAPS = [
   [
     [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
@@ -225,6 +226,15 @@ let enemies = []
 let pickups = []
 let particles = []
 
+const redHeart = {
+  active: false,
+  x: 0,
+  y: 0,
+  life: 0,
+  maxLife: 7.0,
+  spawnCooldown: 5.5
+}
+
 const p1 = {
   x: TILE * 1.5,
   y: TILE * 1.5,
@@ -236,7 +246,11 @@ const p1 = {
   dashTimer: 0,
   dashCooldown: 0,
   dashVx: 0,
-  dashVy: 0
+  dashVy: 0,
+  botFireTimer: 0,
+  botMoveDirX: 1,
+  botMoveDirY: 0,
+  botDirTimer: 0
 }
 
 const p2 = {
@@ -279,21 +293,20 @@ function clearTimers() {
 
 function togglePause() {
   if (gameState.value === 'playing') {
+    pausePanel.value = 'main'
+    listeningAction.value = null
     gameState.value = 'paused'
     Object.keys(keys).forEach((k) => {
       keys[k] = false
     })
     playTone(330, 'sine', 0.12, 220)
   } else if (gameState.value === 'paused') {
+    pausePanel.value = 'main'
+    listeningAction.value = null
     gameState.value = 'playing'
     lastTime = performance.now()
     playTone(440, 'sine', 0.12, 660)
   }
-}
-
-function openControlsFromPause() {
-  menuTab.value = 'controls'
-  returnToMainMenu()
 }
 
 function getDiffConfig() {
@@ -316,6 +329,27 @@ function randomDoorEffect() {
   const effect = DOOR_EFFECTS[Math.floor(Math.random() * DOOR_EFFECTS.length)]
   const found = DOOR_CATALOG.find((d) => d.id === effect)
   return { effect, color: found ? found.color : '#38bdf8' }
+}
+
+function spawnRandomRedHeart() {
+  const freeTiles = []
+  for (let y = 1; y < ROWS - 1; y++) {
+    for (let x = 1; x < COLS - 1; x++) {
+      if (grid[y]?.[x] !== 0) continue
+      const cx = (x + 0.5) * TILE
+      const cy = (y + 0.5) * TILE
+      if (Math.hypot(cx - p1.x, cy - p1.y) < TILE * 2) continue
+      if (gameMode.value === 'duo' && Math.hypot(cx - p2.x, cy - p2.y) < TILE * 2) continue
+      freeTiles.push({ x: cx, y: cy })
+    }
+  }
+  if (freeTiles.length === 0) return
+  const spot = freeTiles[Math.floor(Math.random() * freeTiles.length)]
+  redHeart.x = spot.x
+  redHeart.y = spot.y
+  redHeart.life = redHeart.maxLife
+  redHeart.active = true
+  playTone(587, 'sine', 0.14, 880)
 }
 
 function addPoints(pts, target = 'p1') {
@@ -369,7 +403,7 @@ function finishDuel(winnerLabel, summaryText, isDraw = false) {
 }
 
 function damagePlayer(amount, reason = 'Éliminé !', victim = 'p1') {
-  if (gameState.value !== 'playing' || gameMode.value === 'spectator') return
+  if (gameState.value !== 'playing') return
 
   if (victim === 'p2' && gameMode.value === 'duo') {
     if (p2.invuln > 0) return
@@ -445,6 +479,7 @@ function triggerDash(dirX, dirY) {
 
 function setupStage(stageNum, resetTotalScore = false) {
   clearTimers()
+  pausePanel.value = 'main'
   listeningAction.value = null
   const isDuo = gameMode.value === 'duo'
   const cfg = getDiffConfig()
@@ -457,6 +492,10 @@ function setupStage(stageNum, resetTotalScore = false) {
   lasers = []
   enemies = []
   pickups = []
+
+  redHeart.active = false
+  redHeart.life = 0
+  redHeart.spawnCooldown = 5.0
 
   if (resetTotalScore) {
     score.value = 0
@@ -484,7 +523,11 @@ function setupStage(stageNum, resetTotalScore = false) {
   invertControlsTimer = 0
   invertPointsTimer = 0
   tripleShotTimer = 0
-  activeEffectLabel.value = isDuo ? `DUO 1V1 · ${getNameP1()} VS ${getNameP2()}` : `STAGE ${stageNum} / 3`
+  activeEffectLabel.value = isDuo
+    ? `DUO 1V1 · ${getNameP1()} VS ${getNameP2()}`
+    : gameMode.value === 'spectator'
+      ? `MODE VISITEUR IA · STAGE ${stageNum} / 3`
+      : `STAGE ${stageNum} / 3`
   activeEffectColor.value = isDuo ? '#f72585' : '#38bdf8'
 
   p1.x = TILE * 1.5
@@ -495,6 +538,10 @@ function setupStage(stageNum, resetTotalScore = false) {
   p1.recoil = 0
   p1.dashTimer = 0
   p1.dashCooldown = 0
+  p1.botFireTimer = 0.25
+  p1.botMoveDirX = 1
+  p1.botMoveDirY = 0
+  p1.botDirTimer = 0.12
 
   p2.x = TILE * 13.5
   p2.y = TILE * 9.5
@@ -605,6 +652,7 @@ function nextStage() {
 
 function returnToMainMenu() {
   clearTimers()
+  pausePanel.value = 'main'
   listeningAction.value = null
   particles = []
   gameState.value = 'menu'
@@ -792,6 +840,119 @@ function canMoveTo(nx, ny, radius) {
   return true
 }
 
+function findNextTileDirectionBFS(fromX, fromY, targetX, targetY, avoidMonsters = false) {
+  const startGx = Math.max(0, Math.min(COLS - 1, Math.floor(fromX / TILE)))
+  const startGy = Math.max(0, Math.min(ROWS - 1, Math.floor(fromY / TILE)))
+  const goalGx = Math.max(0, Math.min(COLS - 1, Math.floor(targetX / TILE)))
+  const goalGy = Math.max(0, Math.min(ROWS - 1, Math.floor(targetY / TILE)))
+
+  if (startGx === goalGx && startGy === goalGy) {
+    const dx = targetX - fromX
+    const dy = targetY - fromY
+    const len = Math.hypot(dx, dy)
+    return len > 1 ? { x: dx / len, y: dy / len } : { x: 0, y: 0 }
+  }
+
+  const dangerTiles = new Set()
+  if (avoidMonsters && enemies.length > 0) {
+    for (const en of enemies) {
+      const egx = Math.floor(en.x / TILE)
+      const egy = Math.floor(en.y / TILE)
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          const dgx = egx + ox
+          const dgy = egy + oy
+          if (dgx === goalGx && dgy === goalGy) continue
+          if (dgx >= 0 && dgx < COLS && dgy >= 0 && dgy < ROWS) {
+            dangerTiles.add(`${dgx},${dgy}`)
+          }
+        }
+      }
+    }
+  }
+
+  const runSearch = (ignoreDanger) => {
+    const visited = Array.from({ length: ROWS }, () => Array(COLS).fill(false))
+    const parent = Array.from({ length: ROWS }, () => Array(COLS).fill(null))
+    const queue = [[startGx, startGy]]
+    visited[startGy][startGx] = true
+
+    const dirs = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1]
+    ]
+
+    let found = false
+    while (queue.length > 0) {
+      const [cx, cy] = queue.shift()
+      if (cx === goalGx && cy === goalGy) {
+        found = true
+        break
+      }
+      for (const [ox, oy] of dirs) {
+        const nx = cx + ox
+        const ny = cy + oy
+        if (nx < 0 || nx >= COLS || ny < 0 || ny >= ROWS || visited[ny][nx]) continue
+        const cell = grid[ny]?.[nx]
+        if (cell === 1 || cell === 2) continue
+        if (!ignoreDanger && dangerTiles.has(`${nx},${ny}`)) continue
+        visited[ny][nx] = true
+        parent[ny][nx] = [cx, cy]
+        queue.push([nx, ny])
+      }
+    }
+
+    let stepGx = goalGx
+    let stepGy = goalGy
+    if (found) {
+      while (parent[stepGy]?.[stepGx]) {
+        const [px, py] = parent[stepGy][stepGx]
+        if (px === startGx && py === startGy) break
+        stepGx = px
+        stepGy = py
+      }
+      return { x: stepGx, y: stepGy, ok: true }
+    }
+
+    let bestDist = Infinity
+    let bestTile = null
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        if (!visited[y][x]) continue
+        if (x === startGx && y === startGy) continue
+        const d = Math.hypot(x - goalGx, y - goalGy)
+        if (d < bestDist) {
+          bestDist = d
+          let tx = x
+          let ty = y
+          while (parent[ty]?.[tx]) {
+            const [px, py] = parent[ty][tx]
+            if (px === startGx && py === startGy) break
+            tx = px
+            ty = py
+          }
+          bestTile = { x: tx, y: ty, ok: true }
+        }
+      }
+    }
+    return bestTile || { x: goalGx, y: goalGy, ok: false }
+  }
+
+  let nextTile = runSearch(false)
+  if (!nextTile.ok) {
+    nextTile = runSearch(true)
+  }
+
+  const centerX = (nextTile.x + 0.5) * TILE
+  const centerY = (nextTile.y + 0.5) * TILE
+  const dx = centerX - fromX
+  const dy = centerY - fromY
+  const len = Math.hypot(dx, dy)
+  return len > 1 ? { x: dx / len, y: dy / len } : { x: 0, y: 0 }
+}
+
 function normalizeAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2
   while (a < -Math.PI) a += Math.PI * 2
@@ -815,6 +976,10 @@ onMounted(() => {
 
     if (e.code === 'Escape' && (gameState.value === 'playing' || gameState.value === 'paused')) {
       e.preventDefault()
+      if (gameState.value === 'paused' && pausePanel.value === 'controls') {
+        pausePanel.value = 'main'
+        return
+      }
       togglePause()
       return
     }
@@ -993,6 +1158,32 @@ onMounted(() => {
     ctx.fillRect(en.x - barW / 2, en.y - 23, barW * ratio, 4)
   }
 
+  function drawRedHeart(nowMs) {
+    if (!redHeart.active) return
+    if (redHeart.life < 2.0 && Math.floor(nowMs * 0.016) % 2 === 0) return
+
+    const beat = 1 + Math.sin(nowMs * 0.012) * 0.12
+    ctx.save()
+    ctx.translate(redHeart.x, redHeart.y)
+    ctx.scale(beat, beat)
+    ctx.shadowBlur = 16
+    ctx.shadowColor = '#f43f5e'
+    ctx.fillStyle = '#f43f5e'
+
+    ctx.beginPath()
+    ctx.moveTo(0, 8)
+    ctx.bezierCurveTo(-13, -2, -13, -13, 0, -5)
+    ctx.bezierCurveTo(13, -13, 13, -2, 0, 8)
+    ctx.fill()
+
+    ctx.fillStyle = '#fda4af'
+    ctx.beginPath()
+    ctx.arc(-4.5, -6, 2.2, 0, Math.PI * 2)
+    ctx.fill()
+
+    ctx.restore()
+  }
+
   lastTime = performance.now()
 
   const loop = (now) => {
@@ -1040,6 +1231,20 @@ onMounted(() => {
       if (invertPointsTimer > 0) invertPointsTimer = Math.max(0, invertPointsTimer - dt)
       if (tripleShotTimer > 0) tripleShotTimer = Math.max(0, tripleShotTimer - dt)
 
+      if (redHeart.active) {
+        redHeart.life -= dt
+        if (redHeart.life <= 0) {
+          redHeart.active = false
+          redHeart.spawnCooldown = 9.5
+        }
+      } else {
+        redHeart.spawnCooldown -= dt
+        if (redHeart.spawnCooldown <= 0) {
+          spawnRandomRedHeart()
+          redHeart.spawnCooldown = 11.0
+        }
+      }
+
       if (isReloading.value) {
         reloadTimer -= dt
         if (reloadTimer <= 0) {
@@ -1069,9 +1274,27 @@ onMounted(() => {
         }
       })
 
+      let nearestEnemy = null
+      let nearestDist = Infinity
+      for (const en of enemies) {
+        const d = Math.hypot(en.x - p1.x, en.y - p1.y)
+        if (d < nearestDist) {
+          nearestDist = d
+          nearestEnemy = en
+        }
+      }
+
+      const exitX = 13.5 * TILE
+      const exitY = 9.5 * TILE
+
+      const needsHeartNow = redHeart.active && hp.value < maxHp
       const turnSpeed = 4.0
       if (gameMode.value === 'spectator') {
-        p1.targetAngle = Math.atan2(Math.sin(now * 0.0016), Math.cos(now * 0.0012))
+        if (nearestEnemy) {
+          p1.targetAngle = Math.atan2(nearestEnemy.y - p1.y, nearestEnemy.x - p1.x)
+        } else {
+          p1.targetAngle = Math.atan2(p1.botMoveDirY, p1.botMoveDirX)
+        }
       } else {
         if (keys[controls.aimLeft]) p1.targetAngle -= turnSpeed * dt
         if (keys[controls.aimRight]) p1.targetAngle += turnSpeed * dt
@@ -1087,8 +1310,54 @@ onMounted(() => {
         let dx1 = 0
         let dy1 = 0
         if (gameMode.value === 'spectator') {
-          dx1 = Math.cos(now * 0.0012) * moveSpeed
-          dy1 = Math.sin(now * 0.0016) * moveSpeed
+          p1.botDirTimer -= dt
+          if (p1.botDirTimer <= 0) {
+            p1.botDirTimer = 0.1
+            const goalX = needsHeartNow ? redHeart.x : nearestEnemy ? nearestEnemy.x : exitX
+            const goalY = needsHeartNow ? redHeart.y : nearestEnemy ? nearestEnemy.y : exitY
+            const stepDir = findNextTileDirectionBFS(p1.x, p1.y, goalX, goalY, Boolean(nearestEnemy))
+
+            let repX = 0
+            let repY = 0
+            for (const en of enemies) {
+              const rx = p1.x - en.x
+              const ry = p1.y - en.y
+              const dist = Math.hypot(rx, ry)
+              if (dist > 0.1 && dist < 56) {
+                const weight = (56 - dist) / 56
+                repX += (rx / dist) * weight * 1.4
+                repY += (ry / dist) * weight * 1.4
+              }
+            }
+
+            const mixX = stepDir.x + repX
+            const mixY = stepDir.y + repY
+            const mixLen = Math.hypot(mixX, mixY)
+            if (mixLen > 0.01) {
+              p1.botMoveDirX = mixX / mixLen
+              p1.botMoveDirY = mixY / mixLen
+            } else {
+              p1.botMoveDirX = stepDir.x
+              p1.botMoveDirY = stepDir.y
+            }
+          }
+
+          const stepX = p1.botMoveDirX * moveSpeed * dt
+          const stepY = p1.botMoveDirY * moveSpeed * dt
+          if (canMoveTo(p1.x + stepX, p1.y, p1.radius)) {
+            dx1 = p1.botMoveDirX * moveSpeed
+          }
+          if (canMoveTo(p1.x, p1.y + stepY, p1.radius)) {
+            dy1 = p1.botMoveDirY * moveSpeed
+          }
+          if (dx1 === 0 && dy1 === 0) {
+            const fallback = findNextTileDirectionBFS(p1.x, p1.y, exitX, exitY, false)
+            if (canMoveTo(p1.x + fallback.x * moveSpeed * dt, p1.y, p1.radius)) {
+              dx1 = fallback.x * moveSpeed
+            } else if (canMoveTo(p1.x, p1.y + fallback.y * moveSpeed * dt, p1.radius)) {
+              dy1 = fallback.y * moveSpeed
+            }
+          }
         } else {
           const inv = invertControlsTimer > 0 ? -1 : 1
           if (keys[controls.up] || (gameMode.value === 'solo' && keys['ArrowUp'])) dy1 -= moveSpeed * inv
@@ -1099,6 +1368,18 @@ onMounted(() => {
 
         if (canMoveTo(p1.x + dx1 * dt, p1.y, p1.radius)) p1.x += dx1 * dt
         if (canMoveTo(p1.x, p1.y + dy1 * dt, p1.radius)) p1.y += dy1 * dt
+      }
+
+      if (gameMode.value === 'spectator' && !isReloading.value) {
+        if (ammo.value <= 0) {
+          startReload('p1')
+        } else if (nearestEnemy && nearestDist < 420 && Math.abs(diff) < 0.35) {
+          p1.botFireTimer -= dt
+          if (p1.botFireTimer <= 0) {
+            p1.botFireTimer = 0.24
+            shootLaser(p1.x, p1.y, p1.angle, 'p1')
+          }
+        }
       }
 
       if (gameMode.value === 'duo') {
@@ -1114,38 +1395,60 @@ onMounted(() => {
         if (canMoveTo(p2.x, p2.y + dy2 * dt, p2.radius)) p2.y += dy2 * dt
       }
 
-      if (gameMode.value !== 'spectator') {
-        pickups.forEach((pk) => {
-          if (!pk.active) return
-          if (Math.hypot(p1.x - pk.x, p1.y - pk.y) < p1.radius + 14) {
-            pk.active = false
-            pk.respawn = 12
-            if (pk.type === 'ammo') {
-              ammo.value = Math.min(maxAmmo, ammo.value + 12)
-              isReloading.value = false
+      if (redHeart.active) {
+        if (Math.hypot(p1.x - redHeart.x, p1.y - redHeart.y) < p1.radius + 15) {
+          hp.value = maxHp
+          redHeart.active = false
+          redHeart.spawnCooldown = 11.0
+          spawnBurst(redHeart.x, redHeart.y, '#f43f5e', 16)
+          activeEffectLabel.value = 'CŒUR ROUGE · HP RECHARGÉS À 100 !'
+          activeEffectColor.value = '#f43f5e'
+          playTone(587, 'sine', 0.14, 987)
+        } else if (gameMode.value === 'duo' && Math.hypot(p2.x - redHeart.x, p2.y - redHeart.y) < p2.radius + 15) {
+          hpP2.value = maxHp
+          redHeart.active = false
+          redHeart.spawnCooldown = 11.0
+          spawnBurst(redHeart.x, redHeart.y, '#f43f5e', 16)
+          activeEffectLabel.value = `CŒUR ROUGE · ${getNameP2()} HP À 100 !`
+          activeEffectColor.value = '#f43f5e'
+          playTone(587, 'sine', 0.14, 987)
+        }
+      }
+
+      pickups.forEach((pk) => {
+        if (!pk.active) return
+        if (Math.hypot(p1.x - pk.x, p1.y - pk.y) < p1.radius + 14) {
+          pk.active = false
+          pk.respawn = 12
+          if (pk.type === 'ammo') {
+            ammo.value = Math.min(maxAmmo, ammo.value + 12)
+            isReloading.value = false
+            if (gameMode.value !== 'spectator') {
               activeEffectLabel.value = '+12 MUNITIONS'
               activeEffectColor.value = '#38bdf8'
               playTone(620, 'triangle', 0.15, 880)
-            } else if (pk.type === 'heal') {
-              hp.value = Math.min(maxHp, hp.value + 25)
+            }
+          } else if (pk.type === 'heal') {
+            hp.value = Math.min(maxHp, hp.value + 25)
+            if (gameMode.value !== 'spectator') {
               activeEffectLabel.value = '+25 SANTÉ (HP)'
               activeEffectColor.value = '#22c55e'
               playTone(480, 'sine', 0.2, 720)
             }
-          } else if (gameMode.value === 'duo' && Math.hypot(p2.x - pk.x, p2.y - pk.y) < p2.radius + 14) {
-            pk.active = false
-            pk.respawn = 12
-            if (pk.type === 'ammo') {
-              ammoP2.value = Math.min(maxAmmo, ammoP2.value + 12)
-              isReloadingP2.value = false
-              playTone(620, 'triangle', 0.15, 880)
-            } else if (pk.type === 'heal') {
-              hpP2.value = Math.min(maxHp, hpP2.value + 25)
-              playTone(480, 'sine', 0.2, 720)
-            }
           }
-        })
-      }
+        } else if (gameMode.value === 'duo' && Math.hypot(p2.x - pk.x, p2.y - pk.y) < p2.radius + 14) {
+          pk.active = false
+          pk.respawn = 12
+          if (pk.type === 'ammo') {
+            ammoP2.value = Math.min(maxAmmo, ammoP2.value + 12)
+            isReloadingP2.value = false
+            playTone(620, 'triangle', 0.15, 880)
+          } else if (pk.type === 'heal') {
+            hpP2.value = Math.min(maxHp, hpP2.value + 25)
+            playTone(480, 'sine', 0.2, 720)
+          }
+        }
+      })
 
       const playersToCheck = gameMode.value === 'duo' ? [p1, p2] : [p1]
       for (const pl of playersToCheck) {
@@ -1156,7 +1459,7 @@ onMounted(() => {
         if (grid[gy]?.[gx] === 3) {
           const door = doors.find((d) => d.gx === gx && d.gy === gy)
           if (door && gameMode.value !== 'spectator') triggerDoor(door, pl, playerKey)
-        } else if (grid[gy]?.[gx] === 4 && gameMode.value === 'solo') {
+        } else if (grid[gy]?.[gx] === 4 && gameMode.value !== 'duo') {
           if (enemies.length === 0) {
             completeStage()
             break
@@ -1195,7 +1498,22 @@ onMounted(() => {
         }
 
         if (distToPlayer < p1.radius + 13) {
+          if (gameMode.value === 'spectator' && distToPlayer > 0.1) {
+            const pushX = toPlayerX / distToPlayer
+            const pushY = toPlayerY / distToPlayer
+            const sepDist = (p1.radius + 13 - distToPlayer) + 4
+            if (canMoveTo(p1.x + pushX * sepDist, p1.y, p1.radius)) {
+              p1.x += pushX * sepDist
+            }
+            if (canMoveTo(p1.x, p1.y + pushY * sepDist, p1.radius)) {
+              p1.y += pushY * sepDist
+            }
+            p1.botMoveDirX = pushX
+            p1.botMoveDirY = pushY
+            p1.botDirTimer = 0.05
+          }
           damagePlayer(en.kind === 'rusher' ? 25 : 20, 'Touché par un monstre !', 'p1')
+          if (gameState.value !== 'playing') break
         }
 
         en.shootTimer -= dt
@@ -1280,6 +1598,7 @@ onMounted(() => {
         } else if (Math.hypot(l.x - p1.x, l.y - p1.y) < 16) {
           lasers.splice(i, 1)
           damagePlayer(15, 'Touché par un laser de monstre !', 'p1')
+          if (gameState.value !== 'playing') break
         }
       }
     }
@@ -1321,7 +1640,7 @@ onMounted(() => {
           ctx.setLineDash([5, 4])
           ctx.strokeRect(px + 5, py + 5, TILE - 10, TILE - 10)
           ctx.setLineDash([])
-        } else if (cell === 4 && gameMode.value === 'solo') {
+        } else if (cell === 4 && gameMode.value !== 'duo') {
           const exitReady = enemies.length === 0
           ctx.fillStyle = exitReady ? 'rgba(16, 185, 129, 0.32)' : 'rgba(100, 116, 139, 0.16)'
           ctx.fillRect(px + 3, py + 3, TILE - 6, TILE - 6)
@@ -1361,11 +1680,13 @@ onMounted(() => {
       ctx.restore()
     })
 
+    drawRedHeart(now)
+
     enemies.forEach((en) => {
       drawMonster(en, now)
     })
 
-    if ((gameState.value === 'playing' || gameState.value === 'paused') && gameMode.value !== 'spectator') {
+    if (gameState.value === 'playing' || gameState.value === 'paused') {
       ctx.save()
       ctx.strokeStyle = 'rgba(0, 245, 212, 0.24)'
       ctx.setLineDash([4, 6])
@@ -1383,7 +1704,8 @@ onMounted(() => {
         keys[controls.left] ||
         keys[controls.right] ||
         (gameMode.value === 'solo' &&
-          (keys['ArrowUp'] || keys['ArrowDown'] || keys['ArrowLeft'] || keys['ArrowRight']))
+          (keys['ArrowUp'] || keys['ArrowDown'] || keys['ArrowLeft'] || keys['ArrowRight'])) ||
+        gameMode.value === 'spectator'
     )
     drawHunter(p1, '#00f5d4', '#38bdf8', p1Moving, now)
 
@@ -1546,66 +1868,189 @@ onMounted(() => {
       </span>
       <span class="text-slate-400 hidden lg:inline">
         <strong class="text-cyan-300">Échap</strong> : Pause ·
+        <strong class="text-rose-400">Cœur rouge</strong> : HP à 100 (disparaît après quelques secondes) ·
         <template v-if="gameMode === 'duo'">
-          Duel <strong class="text-pink-400">1v1</strong> sans monstres · Flèches + <strong class="text-pink-300">{{ formatKeyCode(controls.shootP2) }}</strong> pour Joueur 2
+          Duel <strong class="text-pink-400">1v1</strong> sans monstres
+        </template>
+        <template v-else-if="gameMode === 'spectator'">
+          IA Visiteur : élimine les monstres puis rejoint <strong class="text-emerald-400">EXIT</strong>
         </template>
         <template v-else>
-          Éliminer tous les monstres puis franchir <strong class="text-emerald-400">EXIT</strong> · 3 stages (1 → 2 → 3)
+          Éliminer tous les monstres puis franchir <strong class="text-emerald-400">EXIT</strong> · 3 stages
         </template>
       </span>
     </div>
 
     <!-- ARÈNE + MENU TOUT-EN-UN ADAPTÉ À L'ÉCRAN SANS SCROLL -->
-    <div class="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden rounded-xl border border-cyan-400/25 bg-[#05070f] shadow-inner shadow-cyan-950/60">
-      <canvas ref="canvasRef" :width="COLS * TILE" :height="ROWS * TILE" class="max-h-full max-w-full w-auto h-auto object-contain cursor-crosshair" />
+    <div class="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden rounded-xl border border-cyan-400/25 bg-[#05070f] shadow-inner shadow-cyan-950/60">
+      <canvas
+        ref="canvasRef"
+        :width="COLS * TILE"
+        :height="ROWS * TILE"
+        class="block max-w-full max-h-full aspect-[15/11] object-contain cursor-crosshair"
+      />
 
-      <!-- MENU PAUSE [ÉCHAP] -->
+      <!-- MENU PAUSE [ÉCHAP] AVEC ÉDITION DES COMMANDES SUR PLACE -->
       <div
         v-if="gameState === 'paused'"
-        class="absolute inset-0 z-20 bg-slate-950/90 backdrop-blur-md flex flex-col items-center justify-center p-4 text-center space-y-3"
+        class="absolute inset-0 z-20 bg-slate-950/88 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto"
       >
-        <p class="text-xs uppercase tracking-widest text-amber-300 font-extrabold">
-          {{ gameMode === 'duo' ? `Duo 1v1 · ${getNameP1()} vs ${getNameP2()}` : `Stage ${currentStage} / 3` }} · Temps restant : {{ timeLeft }}s
-        </p>
-        <h2 class="text-3xl sm:text-4xl font-black text-white tracking-wide drop-shadow">
-          JEU EN PAUSE
-        </h2>
-        <p class="text-xs sm:text-sm text-slate-300">
-          Score : <strong class="text-amber-300">{{ score }} pts</strong>
-          <template v-if="gameMode === 'duo'">
-            · <strong class="text-pink-300">{{ getNameP2() }} : {{ scoreP2 }} pts</strong>
-          </template>
-          · Appuie sur <strong class="text-cyan-300">Échap</strong> pour reprendre.
-        </p>
-        <div class="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-          <button
-            type="button"
-            class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-400 to-teal-300 hover:brightness-110 hover:-translate-y-0.5 text-slate-950 font-black text-xs sm:text-sm shadow-lg shadow-cyan-500/30 transition cursor-pointer"
-            @click="togglePause"
-          >
-            Reprendre la partie
-          </button>
-          <button
-            type="button"
-            class="px-4 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 hover:-translate-y-0.5 text-slate-100 font-bold text-xs sm:text-sm border border-slate-700 transition cursor-pointer"
-            @click="setupStage(currentStage, true)"
-          >
-            Recommencer la manche
-          </button>
-          <button
-            type="button"
-            class="px-4 py-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 hover:-translate-y-0.5 text-amber-300 font-bold text-xs sm:text-sm border border-amber-400/25 transition cursor-pointer"
-            @click="openControlsFromPause"
-          >
-            Commandes
-          </button>
-          <button
-            type="button"
-            class="px-4 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 hover:-translate-y-0.5 text-rose-300 font-bold text-xs sm:text-sm border border-rose-400/40 transition cursor-pointer"
-            @click="returnToMainMenu"
-          >
-            Menu principal
-          </button>
+        <div class="laser-bg pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+          <div class="laser-grid" />
+          <div class="laser-glow-cyan" />
+          <div class="laser-glow-pink" />
+          <div class="laser-beam laser-beam-1" />
+          <div class="laser-beam laser-beam-2" />
+          <div class="laser-beam laser-beam-3" />
+        </div>
+
+        <!-- Vue principale de la pause -->
+        <div
+          v-if="pausePanel === 'main'"
+          class="relative z-10 w-full max-w-md rounded-2xl border border-cyan-400/35 bg-slate-900/90 backdrop-blur-xl p-5 sm:p-6 text-center shadow-2xl shadow-cyan-950/70 space-y-4"
+        >
+          <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-400/15 border border-amber-400/35 text-[11px] font-extrabold uppercase tracking-widest text-amber-300">
+            <span>Pause</span>
+            <span>·</span>
+            <span>{{ gameMode === 'duo' ? 'Duo 1v1' : `Stage ${currentStage} / 3` }}</span>
+          </div>
+
+          <h2 class="text-2xl sm:text-3xl font-black tracking-wide text-white">
+            JEU EN PAUSE
+          </h2>
+
+          <div class="grid grid-cols-3 gap-2 rounded-xl bg-slate-950/80 border border-slate-800/90 p-2.5 text-xs">
+            <div>
+              <span class="block text-[10px] uppercase tracking-wider text-slate-400">Temps</span>
+              <strong class="text-sm font-black text-purple-300">{{ timeLeft }}s</strong>
+            </div>
+            <div>
+              <span class="block text-[10px] uppercase tracking-wider text-slate-400">Score</span>
+              <strong class="text-sm font-black text-amber-300">{{ score }} pts</strong>
+            </div>
+            <div>
+              <span class="block text-[10px] uppercase tracking-wider text-slate-400">Santé</span>
+              <strong class="text-sm font-black" :class="hp <= 30 ? 'text-rose-400' : 'text-emerald-400'">{{ hp }} HP</strong>
+            </div>
+          </div>
+
+          <p v-if="gameMode === 'duo'" class="text-xs font-semibold text-pink-300">
+            {{ getNameP2() }} : {{ scoreP2 }} pts · {{ hpP2 }} HP
+          </p>
+
+          <div class="flex flex-col gap-2.5 pt-1">
+            <button
+              type="button"
+              class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-300 to-emerald-300 hover:brightness-110 text-slate-950 font-black text-sm shadow-lg shadow-cyan-500/25 transition cursor-pointer"
+              @click="togglePause"
+            >
+              Reprendre la partie [Échap]
+            </button>
+
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                class="py-2.5 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-bold text-xs border border-amber-400/30 transition cursor-pointer"
+                @click="pausePanel = 'controls'"
+              >
+                Commandes
+              </button>
+              <button
+                type="button"
+                class="py-2.5 px-3 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-100 font-bold text-xs border border-slate-700 transition cursor-pointer"
+                @click="soundEnabled = !soundEnabled"
+              >
+                Son : {{ soundEnabled ? 'Activé' : 'Coupé' }}
+              </button>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                class="py-2.5 px-3 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-100 font-bold text-xs border border-slate-700 transition cursor-pointer"
+                @click="setupStage(currentStage, true)"
+              >
+                Recommencer
+              </button>
+              <button
+                type="button"
+                class="py-2.5 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 font-bold text-xs border border-rose-400/35 transition cursor-pointer"
+                @click="returnToMainMenu"
+              >
+                Menu principal
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sous-panneau Commandes directement dans la pause -->
+        <div
+          v-else
+          class="relative z-10 w-full max-w-2xl rounded-2xl border border-amber-400/35 bg-slate-900/95 backdrop-blur-xl p-4 sm:p-5 shadow-2xl shadow-cyan-950/70 space-y-3"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+            <div>
+              <p class="text-[10px] uppercase tracking-widest text-amber-300 font-extrabold">
+                Pause · Partie en cours conservée
+              </p>
+              <h3 class="text-lg sm:text-xl font-black text-white">
+                Modifier les commandes
+              </h3>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold text-xs text-amber-300 transition cursor-pointer"
+                @click="resetControls"
+              >
+                Par défaut
+              </button>
+              <button
+                type="button"
+                class="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-teal-300 hover:brightness-110 font-black text-xs text-slate-950 transition cursor-pointer"
+                @click="pausePanel = 'main'; listeningAction = null"
+              >
+                Retour à la pause
+              </button>
+            </div>
+          </div>
+
+          <p class="text-xs text-slate-400">
+            Clique sur une touche puis appuie sur la nouvelle touche (Échap pour annuler). Tes changements s'appliquent immédiatement.
+          </p>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-60 overflow-y-auto pr-1">
+            <div
+              v-for="item in CONTROL_LABELS"
+              :key="item.key"
+              class="flex items-center justify-between bg-slate-950/85 border border-slate-800 px-3 py-1.5 rounded-xl text-xs"
+            >
+              <span class="font-semibold text-slate-200">{{ item.label }}</span>
+              <button
+                type="button"
+                class="px-3 py-1 rounded-lg font-black min-w-[92px] text-center transition cursor-pointer"
+                :class="
+                  listeningAction === item.key
+                    ? 'bg-amber-400 text-slate-950 animate-pulse'
+                    : 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/40'
+                "
+                @click="startListening(item.key)"
+              >
+                {{ listeningAction === item.key ? 'Appuie...' : formatKeyCode(controls[item.key]) }}
+              </button>
+            </div>
+          </div>
+
+          <div class="flex justify-end pt-1">
+            <button
+              type="button"
+              class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-300 to-emerald-300 hover:brightness-110 text-slate-950 font-black text-xs sm:text-sm shadow-lg shadow-cyan-500/25 transition cursor-pointer"
+              @click="togglePause"
+            >
+              Reprendre la partie [Échap]
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1685,6 +2130,7 @@ onMounted(() => {
 
             <div class="relative z-10 flex flex-wrap items-center justify-center gap-2.5">
               <input
+                v-if="gameMode !== 'spectator'"
                 v-model="pseudo"
                 type="text"
                 maxlength="16"
@@ -1763,7 +2209,7 @@ onMounted(() => {
               class="relative z-10 px-7 py-3 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-300 to-emerald-300 hover:brightness-110 hover:-translate-y-0.5 text-slate-950 font-black text-sm sm:text-base shadow-[0_0_28px_rgba(34,211,238,0.45)] ring-1 ring-white/40 transition cursor-pointer"
               @click="startNewRun"
             >
-              {{ gameMode === 'duo' ? `Lancer le Duel 1v1 (${getNameP1()} vs ${getNameP2()})` : 'Commencer au Stage 1' }}
+              {{ gameMode === 'duo' ? `Lancer le Duel 1v1 (${getNameP1()} vs ${getNameP2()})` : gameMode === 'spectator' ? 'Lancer la Demo Visiteur IA' : 'Commencer au Stage 1' }}
             </button>
           </div>
 
@@ -1775,9 +2221,9 @@ onMounted(() => {
               </p>
             </div>
             <div class="bg-slate-900/90 border border-rose-500/20 rounded-xl p-3 space-y-1">
-              <h3 class="font-black text-rose-400">Murs & Tirs</h3>
+              <h3 class="font-black text-rose-400">Cœur Rouge & Soins</h3>
               <p class="text-slate-300 leading-snug">
-                Murs orange en pointillés : <strong>destructibles</strong> (+60 pts). Murs bleus pleins : <strong>blindés</strong> (rebond laser, -5 HP si tiré).
+                Un <strong>cœur rouge</strong> apparaît de temps en temps et recharge les <strong>HP à 100</strong> dans tous les modes, mais disparaît après quelques secondes s'il n'est pas ramassé.
               </p>
             </div>
             <div class="bg-slate-900/90 border border-cyan-500/20 rounded-xl p-3 space-y-1">
@@ -1787,9 +2233,9 @@ onMounted(() => {
               </p>
             </div>
             <div class="bg-slate-900/90 border border-amber-500/20 rounded-xl p-3 space-y-1">
-              <h3 class="font-black text-amber-300">Combo & Victoire</h3>
+              <h3 class="font-black text-amber-300">Murs, Combo & Victoire</h3>
               <p class="text-slate-300 leading-snug">
-                <strong>3 portes différentes d'affilée</strong> = <strong>+350 pts</strong>. En 1v1, mettre l'autre K.O. ou avoir le meilleur score à la fin du temps fait gagner.
+                Murs orange destructibles (+60 pts), murs bleus blindés (rebond, -5 HP). <strong>3 portes différentes d'affilée</strong> = <strong>+350 pts</strong>.
               </p>
             </div>
           </div>
